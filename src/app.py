@@ -1,5 +1,5 @@
 import os
-from typing import List
+from typing import List, Dict, Any
 from dotenv import load_dotenv
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
@@ -7,26 +7,52 @@ from vectordb import VectorDB
 from langchain_openai import ChatOpenAI
 from langchain_groq import ChatGroq
 from langchain_google_genai import ChatGoogleGenerativeAI
+from pathlib import Path
+import json
+from textwrap import dedent
 
 # Load environment variables
 load_dotenv()
 
 
-def load_documents() -> List[str]:
+def load_documents() -> List[Dict[str, Any]]:
     """
     Load documents for demonstration.
 
     Returns:
         List of sample documents
     """
-    results = []
-    # TODO: Implement document loading
-    # HINT: Read the documents from the data directory
-    # HINT: Return a list of documents
-    # HINT: Your implementation depends on the type of documents you are using (.txt, .pdf, etc.)
+    documents: List[Dict[str, Any]] = []
+    data_dir = Path(__file__).resolve().parent.parent / "data"
 
-    # Your implementation here
-    return results
+    if not data_dir.exists():
+        raise FileNotFoundError(f"Data directory not found at {data_dir}")
+
+    supported_ext = {".txt"}
+
+    for file_path in sorted(data_dir.iterdir()):
+        if file_path.suffix.lower() not in supported_ext or not file_path.is_file():
+            continue
+
+        try:
+            content = file_path.read_text(encoding="utf-8").strip()
+        except UnicodeDecodeError:
+            content = file_path.read_text(encoding="utf-8", errors="ignore").strip()
+
+        if not content:
+            continue
+
+        documents.append(
+            {
+                "content": content,
+                "metadata": {
+                    "source": file_path.name,
+                    "path": str(file_path),
+                },
+            }
+        )
+
+    return documents
 
 
 class RAGAssistant:
@@ -48,12 +74,21 @@ class RAGAssistant:
         # Initialize vector database
         self.vector_db = VectorDB()
 
-        # Create RAG prompt template
-        # TODO: Implement your RAG prompt template
-        # HINT: Use ChatPromptTemplate.from_template() with a template string
-        # HINT: Your template should include placeholders for {context} and {question}
-        # HINT: Design your prompt to effectively use retrieved context to answer questions
-        self.prompt_template = None  # Your implementation here
+        template = dedent(
+            """
+            You are an AI research assistant tasked with answering questions using the context that follows.
+            Only rely on the provided context. If the answer is not explicitly contained in the context, reply
+            that the information is unavailable. Cite document names when helpful.
+
+            Context:
+            {context}
+
+            Question: {question}
+            Helpful answer:
+            """
+        ).strip()
+
+        self.prompt_template = ChatPromptTemplate.from_template(template)
 
         # Create the chain
         self.chain = self.prompt_template | self.llm | StrOutputParser()
@@ -103,6 +138,43 @@ class RAGAssistant:
         """
         self.vector_db.add_documents(documents)
 
+    def _build_context(self, search_results: Dict[str, Any]) -> str:
+        """Create a context string from vector search results."""
+        documents = search_results.get("documents", [[]])
+        metadatas = search_results.get("metadatas", [[]])
+
+        if not documents or not documents[0]:
+            return ""
+
+        context_chunks = []
+        for chunk, metadata in zip(documents[0], metadatas[0]):
+            source = metadata.get("source") if isinstance(metadata, dict) else None
+            header = f"[Source: {source}]" if source else ""
+            context_chunks.append(f"{header}\n{chunk}".strip())
+
+        return "\n\n".join(context_chunks)
+
+    def query(self, question: str, n_results: int = 3) -> Dict[str, Any]:
+        """
+        Query the RAG assistant and return structured results.
+        """
+        search_results = self.vector_db.search(question, n_results=n_results)
+        context = self._build_context(search_results)
+
+        if not context:
+            answer = (
+                "I could not find any relevant context in the knowledge base for that question."
+            )
+        else:
+            answer = self.chain.invoke({"context": context, "question": question})
+
+        return {
+            "answer": answer,
+            "context": context,
+            "source_documents": search_results.get("documents", [[]])[0],
+            "metadatas": search_results.get("metadatas", [[]])[0],
+        }
+
     def invoke(self, input: str, n_results: int = 3) -> str:
         """
         Query the RAG assistant.
@@ -114,16 +186,7 @@ class RAGAssistant:
         Returns:
             Dictionary containing the answer and retrieved context
         """
-        llm_answer = ""
-        # TODO: Implement the RAG query pipeline
-        # HINT: Use self.vector_db.search() to retrieve relevant context chunks
-        # HINT: Combine the retrieved document chunks into a single context string
-        # HINT: Use self.chain.invoke() with context and question to generate the response
-        # HINT: Return a string answer from the LLM
-
-        # Your implementation here
-        return llm_answer
-
+        return self.query(input, n_results=n_results)["answer"]
 
 def main():
     """Main function to demonstrate the RAG assistant."""

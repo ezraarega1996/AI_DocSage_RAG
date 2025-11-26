@@ -1,6 +1,9 @@
 import os
+import uuid
+from typing import List, Dict, Any, Optional
+
 import chromadb
-from typing import List, Dict, Any
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from sentence_transformers import SentenceTransformer
 
 
@@ -27,9 +30,19 @@ class VectorDB:
         # Initialize ChromaDB client
         self.client = chromadb.PersistentClient(path="./chroma_db")
 
-        # Load embedding model
+        # Load embedding model once for reuse
         print(f"Loading embedding model: {self.embedding_model_name}")
         self.embedding_model = SentenceTransformer(self.embedding_model_name)
+
+        # Prepare a default text splitter configuration
+        self.default_chunk_size = int(os.getenv("CHUNK_SIZE", "800"))
+        self.default_chunk_overlap = int(os.getenv("CHUNK_OVERLAP", "120"))
+        self.separators = ["\n\n", "\n", ". ", " "]
+        self.text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=self.default_chunk_size,
+            chunk_overlap=self.default_chunk_overlap,
+            separators=self.separators,
+        )
 
         # Get or create collection
         self.collection = self.client.get_or_create_collection(
@@ -39,39 +52,41 @@ class VectorDB:
 
         print(f"Vector database initialized with collection: {self.collection_name}")
 
-    def chunk_text(self, text: str, chunk_size: int = 500) -> List[str]:
+    def chunk_text(
+        self, text: str, chunk_size: Optional[int] = None, chunk_overlap: Optional[int] = None
+    ) -> List[str]:
         """
-        Simple text chunking by splitting on spaces and grouping into chunks.
+        Split incoming text into overlapping chunks using a RecursiveCharacterTextSplitter.
 
         Args:
             text: Input text to chunk
-            chunk_size: Approximate number of characters per chunk
+            chunk_size: Approximate number of characters per chunk (defaults to env / splitter)
+            chunk_overlap: Overlap size between chunks
 
         Returns:
             List of text chunks
         """
-        # TODO: Implement text chunking logic
-        # You have several options for chunking text - choose one or experiment with multiple:
-        #
-        # OPTION 1: Simple word-based splitting
-        #   - Split text by spaces and group words into chunks of ~chunk_size characters
-        #   - Keep track of current chunk length and start new chunks when needed
-        #
-        # OPTION 2: Use LangChain's RecursiveCharacterTextSplitter
-        #   - from langchain_text_splitters import RecursiveCharacterTextSplitter
-        #   - Automatically handles sentence boundaries and preserves context better
-        #
-        # OPTION 3: Semantic splitting (advanced)
-        #   - Split by sentences using nltk or spacy
-        #   - Group semantically related sentences together
-        #   - Consider paragraph boundaries and document structure
-        #
-        # Feel free to try different approaches and see what works best!
+        if not text:
+            return []
 
-        chunks = []
-        # Your implementation here
+        effective_chunk_size = chunk_size or self.default_chunk_size
+        effective_chunk_overlap = (
+            chunk_overlap if chunk_overlap is not None else self.default_chunk_overlap
+        )
 
-        return chunks
+        if (
+            effective_chunk_size == self.default_chunk_size
+            and effective_chunk_overlap == self.default_chunk_overlap
+        ):
+            splitter = self.text_splitter
+        else:
+            splitter = RecursiveCharacterTextSplitter(
+                chunk_size=effective_chunk_size,
+                chunk_overlap=effective_chunk_overlap,
+                separators=self.separators,
+            )
+
+        return [chunk.strip() for chunk in splitter.split_text(text) if chunk.strip()]
 
     def add_documents(self, documents: List) -> None:
         """
@@ -80,18 +95,54 @@ class VectorDB:
         Args:
             documents: List of documents
         """
-        # TODO: Implement document ingestion logic
-        # HINT: Loop through each document in the documents list
-        # HINT: Extract 'content' and 'metadata' from each document dict
-        # HINT: Use self.chunk_text() to split each document into chunks
-        # HINT: Create unique IDs for each chunk (e.g., "doc_0_chunk_0")
-        # HINT: Use self.embedding_model.encode() to create embeddings for all chunks
-        # HINT: Store the embeddings, documents, metadata, and IDs in your vector database
-        # HINT: Print progress messages to inform the user
+        if not documents:
+            print("No documents provided to add.")
+            return
 
         print(f"Processing {len(documents)} documents...")
-        # Your implementation here
-        print("Documents added to vector database")
+
+        all_chunks: List[str] = []
+        all_metadatas: List[Dict[str, Any]] = []
+        ids: List[str] = []
+
+        for doc_index, doc in enumerate(documents):
+            content = (doc.get("content") or "").strip()
+            metadata = doc.get("metadata", {}) or {}
+            if not content:
+                continue
+
+            chunks = self.chunk_text(
+                content,
+                chunk_size=self.default_chunk_size,
+                chunk_overlap=self.default_chunk_overlap,
+            )
+            if not chunks:
+                continue
+
+            for chunk_index, chunk in enumerate(chunks):
+                chunk_id = f"doc_{doc_index}_chunk_{chunk_index}_{uuid.uuid4().hex[:8]}"
+                chunk_metadata = {
+                    **metadata,
+                    "chunk_index": chunk_index,
+                }
+                all_chunks.append(chunk)
+                all_metadatas.append(chunk_metadata)
+                ids.append(chunk_id)
+
+        if not all_chunks:
+            print("No chunks generated from the provided documents.")
+            return
+
+        embeddings = self.embedding_model.encode(all_chunks, convert_to_numpy=True).tolist()
+
+        self.collection.add(
+            ids=ids,
+            documents=all_chunks,
+            metadatas=all_metadatas,
+            embeddings=embeddings,
+        )
+
+        print(f"Documents added to vector database: {len(all_chunks)} chunks stored.")
 
     def search(self, query: str, n_results: int = 5) -> Dict[str, Any]:
         """
@@ -104,17 +155,25 @@ class VectorDB:
         Returns:
             Dictionary containing search results with keys: 'documents', 'metadatas', 'distances', 'ids'
         """
-        # TODO: Implement similarity search logic
-        # HINT: Use self.embedding_model.encode([query]) to create query embedding
-        # HINT: Convert the embedding to appropriate format for your vector database
-        # HINT: Use your vector database's search/query method with the query embedding and n_results
-        # HINT: Return a dictionary with keys: 'documents', 'metadatas', 'distances', 'ids'
-        # HINT: Handle the case where results might be empty
+        if not query:
+            return {"documents": [[]], "metadatas": [[]], "distances": [[]], "ids": [[]]}
 
-        # Your implementation here
-        return {
-            "documents": [],
-            "metadatas": [],
-            "distances": [],
-            "ids": [],
-        }
+        if getattr(self.collection, "count", None) and self.collection.count() == 0:
+            print("Vector store is empty. Please add documents before searching.")
+            return {"documents": [[]], "metadatas": [[]], "distances": [[]], "ids": [[]]}
+
+        query_embedding = (
+            self.embedding_model.encode([query], convert_to_numpy=True)[0].tolist()
+        )
+
+        results = self.collection.query(
+            query_embeddings=[query_embedding],
+            n_results=n_results,
+        )
+
+        # Ensure the expected keys exist
+        for key in ["documents", "metadatas", "distances", "ids"]:
+            results.setdefault(key, [[]])
+
+        return results
+
